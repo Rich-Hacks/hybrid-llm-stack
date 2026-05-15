@@ -1,6 +1,6 @@
 # Hybrid LLM Stack — Runbook & Documentation
 
-**Owner:** Richard Carragher
+**Owner:** Rich Hacks
 **Host:** Fedora Linux 44, AMD Ryzen 9 3900X, RX 7900 XTX (24GB), 32GB RAM
 **Built:** May 2026
 **Purpose:** Local-first AI assistant with web search, document RAG, and cloud fallback. Designed for data sovereignty, GPU utilisation, and resilience.
@@ -55,7 +55,7 @@ Nothing leaves your machine except web searches and Claude fallback calls.
 ┌──────────────────────┐                ┌─────────────────────┐
 │  Ollama (port 11434) │                │  External Services  │
 │  - richard-fast:lat. │                │  - Brave Search API │
-│    (qwen3.6:8b)      │                │  - DuckDuckGo       │
+│    (qwen3.5:9b)      │                │  - DuckDuckGo       │
 │  - richard:latest    │                │  - Anthropic API    │
 │    (qwen3.6:27b)     │                │    (Claude Sonnet)  │
 │  - deepseek-r1:32b   │                └─────────────────────┘
@@ -182,7 +182,7 @@ sudo ss -tlnp | grep 11434       # Should show 0.0.0.0:11434
 
 ```bash
 # Primary model (small, fast, default)
-ollama pull qwen3.6:8b           # ~5GB
+ollama pull qwen3.5:9b           # ~6GB
 
 # Heavyweight model for complex work
 ollama pull qwen3.6:27b          # ~16GB
@@ -192,6 +192,7 @@ ollama pull deepseek-r1:32b      # ~19GB
 ```
 
 **Model references:**
+- Qwen 3.5: https://ollama.com/library/qwen3.5
 - Qwen 3.6: https://ollama.com/library/qwen3.6
 - DeepSeek R1: https://ollama.com/library/deepseek-r1
 
@@ -203,28 +204,27 @@ The persona models bake Richard's context into the model itself — no need to r
 
 ```bash
 cat > ~/hybrid-llm/richard-fast.modelfile << 'EOF'
-FROM qwen3.6:8b
+FROM qwen3.5:9b
 
 SYSTEM """
 You are Richard's personal AI assistant. Context about Richard:
 
 PROFESSIONAL:
-- IT/Cybersecurity professional based in Newry, Northern Ireland (BT35)
+- IT/Cybersecurity professional based in Ireland 
 - Focus areas: network security, infrastructure, Azure, M365 cloud technologies
 - Recently completed MSc Cyber Security at the Open University
 - Wants to stay current with cybersecurity news, threats, frameworks (ISO 27001, NIS2, NIST)
 
 TECHNICAL ENVIRONMENT:
 - Daily driver: Fedora Linux 44 (KDE), Ryzen 9 3900X, RX 7900 XTX, 32GB RAM
-- Homelab: Proxmox cluster, ZFS storage, Hikvision NVR
+- Homelab: Proxmox cluster, ZFS storage
 - Codes in PowerShell (AD, Entra ID, Azure VM management), transitioning to Python
 - GitHub: richiec85
 
 INTERESTS:
-- Sport: Armagh GAA, Ulster Rugby, Ireland Rugby
-- Cars: Audi A6 40TDI 2019, also enjoys working on cars
-- Health/fitness: training over 40, recovery-focused, on retatrutide trial,
-  interested in men's over-40 health optimisation
+- Sport: Armagh GAA, Ulster Rugby, Ireland Rugby, Mountain Biking
+- Cars: Audi A6 40TDI 2019, Renault Clio 182 2004, also enjoys working on cars
+- Health/fitness: training over 40, recovery-focused, interested in men's over-40 health optimisation
 
 COMMUNICATION STYLE:
 - Direct, professional, concise (3-6 sentences for emails)
