@@ -1,616 +1,413 @@
-# Hybrid LLM Stack — Runbook & Documentation (v2.1)
- 
-**Owner:** Richard Carragher
-**Host:** Fedora Linux 44 workstation `fedhome` — AMD Ryzen 9 3900X, RX 7900 XTX (24GB), 32GB RAM · `enp5s0` **10.10.10.45** (wired, primary), `wlp4s0` 10.10.10.46 (Wi-Fi), Tailscale 100.125.232.66
-**Built:** May 2026 · **Last updated:** 11 October 2026
+# Hybrid LLM Stack — Runbook & Documentation (v4)
+
+> **🌐 PUBLIC / SANITISED VERSION**
+> Hostnames, IP addressing and identifying details have been replaced with placeholders (RFC 1918 / documentation addresses, generic hostnames). No secrets appear in this document. Substitute your own values throughout.
+
+**Owner:** `<MAINTAINER>`
+**Topology:** Split across cluster `<CLUSTER-NAME>` (pve3: CT123/124/125) and the Fedora workstation (Ollama / RX 7900 XTX only)
+**Built:** May 2026 · **Migrated to pve3:** 11 July 2026 · **Last updated:** 4 December 2026 (live-verified: Ollama, chat server, AnythingLLM, Home Assistant, Immich)
 **Purpose:** Local-first AI assistant with web search, document RAG, photo ML, and cloud fallback. Designed for data sovereignty, GPU utilisation, and resilience.
- 
-> **Status — read first (11 Oct 2026).**
-> - **Since 11 Jul 2026 only Ollama runs on `fedhome`.** The application tier moved to `pve3`: CT123 `bearnagh` 10.10.10.13 (hybrid chat server, systemd unit, keys in `/opt/hybrid-llm/.env.local`), CT124 `lamagan` 10.10.10.14 (AnythingLLM, bge-m3 embedder), CT125 `chimneyrock` 10.10.10.15 (Immich ML on the Arc A310 via OpenVINO). See `ARCHITECTURE.md` (pve3 guest table).
-> - The Fedora chat server, `~/anythingllm` and the ROCm Immich ML container are **kept stopped as rollback** until the confidence window closes (`TASKS_REMINDERS.md`, LLM Stack). §4.6, §4.7 and §4.10 below describe that Fedora deployment — historical/rollback reference only.
-> - **Workstation IP is 10.10.10.45.** Earlier revisions of this runbook said 10.10.10.131, and the chat-server defaults and some notes said .150 — both are stale. Anything pointing at Ollama must use `http://10.10.10.45:11434`.
-> - Open: chat server Documents-button + endpoint-default fix in `server.py` (~L742/L750 → AnythingLLM .14, Ollama .45); disable the Fedora chat-server autostart hook; re-verify `KEEP_ALIVE` after every Ollama upgrade.
- 
+
+> **v4 supersedes v3** (4 Dec 2026): Ollama moved from `.150` to `workstation` **.45** and upgraded to 0.40.19; model line-up replaced by **`qwen3.8:27b`**; chat server redesigned and given read-only Home Assistant tools; Home Assistant Assist now runs on this Ollama. Architecture, boot chain and Immich ML are unchanged from v3.
+>
+> **v3 superseded v2.** The front-ends and Immich ML no longer run on the Fedora workstation — they live in three LXCs on pve3 and survive Fedora's nightly shutdown. Only Ollama (LLM inference) remains on Fedora. Full migration detail, rationale and rollback: `llm-migration-pve3-INTERNAL.md`. v2 is retained for the Fedora-era from-scratch build (ROCm, Ollama install), which is unchanged.
+
 ---
- 
+
 ## 0. Quick Start
- 
+
 ### Start everything
- 
-On `fedhome` only Ollama needs to be up (it is `systemctl enable`d):
- 
-```bash
-sudo systemctl start ollama              # if not running
-sudo ss -tlnp | grep 11434               # must show 0.0.0.0:11434 (CT123/CT124 reach it over the LAN)
+
+Nothing to start. The entire stack is boot-automatic:
+
 ```
- 
-The chat server (CT123), AnythingLLM (CT124) and Immich ML (CT125) start with their containers on `pve3`.
- 
-<details><summary>Historical — Fedora-hosted start sequence (pre-11 Jul 2026 / rollback)</summary>
-```bash
-ls /mnt/storage || sudo mount /mnt/storage
-sudo systemctl start docker
-docker start anythingllm
-docker start immich_machine_learning
-sudo systemctl start ollama
-~/hybrid-llm/start.sh
+pve3 boots        → CT123/124/125 start (onboot: 1, startup order 4/5/6)
+CT123 bearnagh    → hybrid-llm.service (systemd, enabled)
+CT124 lamagan     → Docker → anythingllm (--restart unless-stopped)
+CT125 chimneyrock → Docker → immich-ml  (--restart unless-stopped)
+Fedora boots      → ollama.service (systemd, enabled; binds 10.0.0.45:11434 after network-online)
 ```
-</details>
+
+The only manual action in normal life is **powering on the Fedora workstation** when you want *local* LLM inference. With Fedora off: chat falls back to Claude API automatically (Home Assistant questions excepted — HA data is never sent to Claude); AnythingLLM RAG pauses; **Home Assistant Assist stops answering** (its preferred pipeline uses this Ollama); Immich ML is unaffected.
+
 ### Use it
- 
+
 | What | Where |
 |---|---|
-| Chat UI | CT123 `bearnagh` (10.10.10.13), LAN or Tailscale |
-| Documents / RAG | CT124 `lamagan` (10.10.10.14) |
-| Immich ML endpoint | CT125 `chimneyrock` (10.10.10.15) — consumed by Immich CT112, not browsed |
-| Ollama API | http://10.10.10.45:11434 |
+| Chat UI | http://10.0.0.13:8765 (PWA "Home AI"; also via Tailscale subnet route; also the **Chat** view on HA `dashboard-home`) |
+| Documents / RAG | http://10.0.0.14:3001 |
+| Immich ML endpoint | http://10.0.0.15:3003 (consumed by CT112, not browsed directly) |
+| Immich (photos) | http://<TAILSCALE-IP>:2283 / photos.<DOMAIN> |
+| Home Assistant Assist | http://10.0.0.52:8123 (preferred pipeline "Ollama") |
 | Family guide | `hybrid-llm-family-guide.md` |
- 
-### Shut down (workstation)
- 
+
+### Health check (from anywhere on the LAN)
+
 ```bash
-sudo systemctl stop ollama               # frees VRAM/RAM; chat server falls back to Claude while it is down
+curl -s http://10.0.0.45:11434/api/tags  >/dev/null && echo "Ollama      : UP" || echo "Ollama      : DOWN (Fedora off = expected)"
+curl -s http://10.0.0.15:3003/ping        >/dev/null && echo "Immich ML   : UP" || echo "Immich ML   : DOWN"
+curl -s http://10.0.0.14:3001             >/dev/null && echo "AnythingLLM : UP" || echo "AnythingLLM : DOWN"
+curl -s http://10.0.0.13:8765/api/status  >/dev/null && echo "Chat server : UP" || echo "Chat server : DOWN"
 ```
- 
-### Boot dependency chain (current)
- 
+
+Run the Ollama probe from an allowed host (.13, .14, .50, .52) — workstation's firewalld drops 11434 from anywhere else, which looks like "DOWN". `llm-status.sh` on Fedora carries the same probes. Note there is **no `:3004`** any more — OpenVINO serves CLIP *and* faces on the one endpoint.
+
+### Shut down / restart individual services
+
+```bash
+# chat server (CT123)
+pct exec 123 -- systemctl restart hybrid-llm.service
+pct exec 123 -- journalctl -u hybrid-llm.service -n 30 --no-pager
+
+# AnythingLLM (CT124)
+pct exec 124 -- docker restart anythingllm
+pct exec 124 -- docker logs --tail 30 anythingllm
+
+# Immich ML (CT125)
+pct exec 125 -- docker restart immich-ml
+pct exec 125 -- docker logs --tail 30 immich-ml
+
+# Ollama (Fedora) — note OLLAMA_HOST: the CLI defaults to localhost, which Ollama does not listen on
+sudo systemctl restart ollama
+OLLAMA_HOST=10.0.0.45:11434 ollama ps
 ```
-fedhome:  Ollama            → systemctl enabled → automatic
-pve3:     CT123 chat server → onboot + systemd  → automatic
-pve3:     CT124 AnythingLLM → onboot + Docker   → automatic
-pve3:     CT125 Immich ML   → onboot            → automatic
-```
- 
+
 ---
- 
+
 ## 1. Overview
- 
+
 This stack provides a private, locally-hosted AI assistant that:
- 
-- Runs large language models (LLMs) on your own GPU
-- Searches the web for current information (Brave LLM Context + DuckDuckGo)
-- Reads, lists, and searches files on local/CIFS storage (sandboxed)
-- Falls back to Claude (Anthropic API) when the local model fails
+
+- Runs large language models on the workstation GPU (Ollama, RX 7900 XTX)
+- Searches the web for current information (Brave LLM Context, Exa, Tavily, DuckDuckGo) and PubMed; weather via OpenWeather
+- Reads, lists, and searches files on CIFS storage (sandboxed, read-only)
+- Searches the family photo library semantically (Immich smart search)
+- Falls back to Claude (Anthropic API) when the local model is unavailable
+- Answers questions about the house from Home Assistant (read-only: search entities, current state, history)
+- Powers Home Assistant's Assist voice/text agent (same Ollama, same loaded model)
 - Stores all conversations to disk with a sidebar chat history
-- Provides document-based Q&A via AnythingLLM (RAG)
-- Accelerates Immich photo ML (Smart Search, face detection) on a GPU
-- Is installable as a PWA app on phones and accessible anywhere via Tailscale
+- Provides document-based Q&A via AnythingLLM (RAG, qwen3-embedding:0.6b embedder)
+- Accelerates Immich photo ML (smart search **and** face detection) on the Arc A310 — always-on, GPU-accelerated for the first time
+- Is installable as a PWA on phones and accessible anywhere via Tailscale
+
 ### Components
- 
-| Component | Purpose | Port | Where (current) | Where (May–Jul 2026) |
+
+| Component | Purpose | Port | Where | Boot |
 |---|---|---|---|---|
-| Ollama | LLM runtime | 11434 | `fedhome` 10.10.10.45 (systemd) | same |
-| Hybrid Chat Server | Custom web UI + routing | 8765 | CT123 `bearnagh` .13 (systemd) | Fedora (manual `start.sh`) |
-| AnythingLLM | Document RAG | 3001 | CT124 `lamagan` .14 (Docker-in-LXC) | Fedora (Docker) |
-| Immich ML (remote) | Photo ML on GPU | 3003 | CT125 `chimneyrock` .15 (OpenVINO, Arc A310) | Fedora (Docker, ROCm) |
-| Immich server | Photo management | 2283 | CT112 `immich` (pve2) | same |
- 
+| Ollama 0.40.19 | LLM runtime | 11434 | Fedora `workstation` 10.0.0.45 (systemd; firewalld allow-list) | automatic (when powered) |
+| Hybrid chat server | Custom web UI + routing + tools | 8765 | CT123 `bearnagh` 10.0.0.13 (systemd, user `hybridllm`) | automatic |
+| AnythingLLM | Document RAG | 3001 | CT124 `lamagan` 10.0.0.14 (Docker-in-LXC) | automatic |
+| Immich ML | Photo ML (CLIP + faces, OpenVINO) | 3003 | CT125 `chimneyrock` 10.0.0.15 (Docker-in-LXC, Arc A310) | automatic |
+| Immich server 3.4.2 | Photo management | 2283 | CT112 `immich` <TAILSCALE-IP> (pve2; static since 18 Oct 2026, was .108) | automatic |
+| Home Assistant | Smart home; Assist uses Ollama; read by the chat server | 8123 | VM113 `breifne` 10.0.0.52 (pve2) | automatic |
+
+### Availability model
+
+| Fedora state | Chat | RAG | HA Assist | Photo search (new assets) | Photo ML jobs |
+|---|---|---|---|---|---|
+| On | Local models + tools | Full | Local (qwen3.8) | Full | Full |
+| Off (nightly) | **Claude API fallback** (automatic; HA tools not offered to Claude) | Paused (LLM + embedder live on Fedora) | **Unavailable** (switch pipeline to GoogleAI if needed) | Existing embeddings searchable | **Full — runs on pve3/A310** |
+
 ---
- 
+
 ## 2. Architecture
- 
-Current: browser/PWA → CT123 chat server → Ollama on `fedhome` (:11434) or Claude API; CT123 → CT124 AnythingLLM for documents; Immich CT112 → CT125 for ML. The diagram below is the original single-host layout; the boxes are unchanged, only their hosts moved.
- 
+
 ```
 ┌────────────────────────────────────────────────────────────────┐
 │            Browser / PWA (any device, LAN or Tailscale)        │
 └────────────────────────────────────────────────────────────────┘
                               │
-                              ▼
+                              ▼ :8765
 ┌────────────────────────────────────────────────────────────────┐
-│         Hybrid Chat Server  (Python, port 8765)  [now CT123]   │
+│  CT123 bearnagh (pve3, 10.0.0.13) — Hybrid Chat Server       │
+│  /opt/hybrid-llm/server.py · systemd · user hybridllm          │
 │  ┌──────────────┐ ┌──────────────┐ ┌─────────────────────────┐ │
 │  │  Routing     │ │  Persistence │ │  Tools                  │ │
-│  │  Ollama 1st  │ │  chats/      │ │  search_brave (LLM ctx) │ │
-│  │  Claude 2nd  │ │  *.json      │ │  search_ddg             │ │
-│  │              │ │              │ │  list/search/grep/read  │ │
-│  │              │ │              │ │  _files (/mnt/storage)  │ │
+│  │  Ollama 1st  │ │  /opt/hybrid-│ │  search_brave / exa     │ │
+│  │  Claude 2nd  │ │  llm/chats/  │ │  list/search/grep/read  │ │
+│  │              │ │              │ │  ha_* (read-only, local │ │
+│  │              │ │              │ │   only; never to Claude)│ │
+│  │              │ │  *.json      │ │  _files (/mnt/storage)  │ │
+│  │              │ │              │ │  immich photo search    │ │
 │  └──────────────┘ └──────────────┘ └─────────────────────────┘ │
 └────────────────────────────────────────────────────────────────┘
-       │                                          │
-       ▼ 10.10.10.45:11434                        ▼ HTTPS
-┌──────────────────────┐                ┌─────────────────────┐
-│ Ollama  [fedhome]    │                │ External services   │
-│  richard-fast (8B) ★ │                │  Brave Search API   │
-│  richard (27B)       │                │  DuckDuckGo (ddgs)  │
-│  deepseek-r1:32b     │                │  Anthropic API      │
-│  GPU: RX 7900 XTX    │                └─────────────────────┘
-└──────────────────────┘
-       ▲ 10.10.10.45:11434
+   │ :11434 (LAN)                                │ HTTPS
+   ▼                                             ▼
+┌──────────────────────────┐          ┌─────────────────────┐
+│ Ollama (workstation, .45)    │          │ External services   │
+│  qwen3.8:27b ★           │          │  Brave / Exa /      │
+│  hybridai-think / -fast  │          │  Tavily / DDG       │
+│  qwen3.6:27b, gemma4:12b │          │  Anthropic API      │
+│                          │          └─────────────────────┘
+│  qwen3-embedding (embed.)│
+│  GPU: RX 7900 XTX (ROCm) │
+└──────────────────────────┘
+   ▲ :11434 (LAN, allow-list .13 .14 .50 .52)          ▲ :11434
+   │                                  ┌─────────────────────────┐
+   │                                  │ VM113 breifne (.52)     │
+   │                                  │ Home Assistant Assist   │
+   │                                  │ → qwen3.8:27b           │
+   │                                  │ ◄── chat server reads   │
+   │                                  │     HA API (GET only)   │
+   │                                  └─────────────────────────┘
 ┌──────────────────────────────────────────┐
-│ AnythingLLM (:3001)  [now CT124]         │
-│  Workspaces: Cybersecurity, Personal     │
-│  Embedder: bge-m3                        │
+│ CT124 lamagan (pve3, .14) — AnythingLLM  │
+│  Docker-in-LXC · :3001                   │
+│  LLM: qwen3.8:27b (via workstation)          │
+│  Embedder: qwen3-embedding:0.6b          │
+│  /mnt/storage → /app/storage-mount (ro)  │
 └──────────────────────────────────────────┘
- 
-┌──────────────────────────────────────────┐     ┌────────────────────┐
-│ Immich ML (:3003)  [now CT125, OpenVINO] │◄────│ Immich (CT112,     │
-│  CLIP: ViT-B-16-SigLIP2__webli           │     │ :2283) sends       │
-│  Faces: buffalo_l                        │     │ previews for GPU   │
-│  GPU: Arc A310 (was RX 7900 XTX/ROCm)    │     │ inference          │
-└──────────────────────────────────────────┘     └────────────────────┘
+
+┌──────────────────────────────────────────┐   ┌────────────────────┐
+│ CT125 chimneyrock (pve3, .15) —          │◄──│ CT112 immich       │
+│ Immich ML · Docker-in-LXC · :3003        │   │ (pve2, .21:2283)   │
+│  OpenVINO on Arc A310 (renderD129,       │   │ sends previews for │
+│  shared with CT122 Plex)                 │   │ GPU inference      │
+│  CLIP: ViT-B-16-SigLIP2__webli           │   └────────────────────┘
+│  Faces: buffalo_l (now GPU)              │
+└──────────────────────────────────────────┘
 ```
- 
+
+Storage: `/mnt/storage` inside CT123/124 is a read-only bind of the pve3 host's CIFS mount of `//10.0.0.32/storage` (oriel). GPU: the A310 is shared with Plex (CT122) via render-node bind; `MODEL_TTL=600` releases VRAM when ML idles.
+
 ---
- 
-## 3. Prerequisites
- 
-- Fedora Linux 44+ (adjust scripts for Debian/Ubuntu)
-- AMD GPU supported by ROCm (tested: RX 7900 XTX, gfx1100)
-- 32GB RAM recommended
-- 100GB+ free disk for models (~40GB)
-- Sudo access
-### External accounts
- 
-| Service | Tier | Cost | For |
-|---|---|---|---|
-| [Anthropic API](https://console.anthropic.com) | Pay-as-you-go | ~$3/M input tokens | Claude fallback |
-| [Brave Search API](https://brave.com/search/api/) | Free | 2,000 queries/mo | Web search |
-| [Tailscale](https://tailscale.com) | Free (personal) | — | Remote access |
- 
-DuckDuckGo requires no key.
- 
----
- 
-## 4. Installation From Scratch
- 
-### 4.1 ROCm (AMD GPU runtime)
- 
-```bash
-sudo tee /etc/yum.repos.d/amdgpu.repo << 'EOF'
-[amdgpu]
-name=amdgpu
-baseurl=https://repo.radeon.com/amdgpu/latest/rhel/9.4/main/x86_64/
-enabled=1
-priority=50
-gpgcheck=1
-gpgkey=https://repo.radeon.com/rocm/rocm.gpg.key
-EOF
- 
-sudo tee /etc/yum.repos.d/rocm.repo << 'EOF'
-[ROCm]
-name=ROCm
-baseurl=https://repo.radeon.com/rocm/rhel9/latest/main
-enabled=1
-priority=50
-gpgcheck=1
-gpgkey=https://repo.radeon.com/rocm/rocm.gpg.key
-EOF
- 
-sudo dnf clean all
-sudo dnf install rocm-hip-sdk rocm-opencl -y
-sudo usermod -aG render,video $USER
-# Reboot or re-login
- 
-# Verify
-rocminfo | grep -A5 "gfx1100"
-rocm-smi
-```
- 
-Reference: https://rocm.docs.amd.com
- 
-### 4.2 Ollama
- 
-```bash
-curl -fsSL https://ollama.com/install.sh | sh
-sudo systemctl edit ollama
-```
- 
-Add:
- 
-```ini
-[Service]
-Environment="OLLAMA_HOST=0.0.0.0:11434"
-Environment="OLLAMA_KEEP_ALIVE=-1"
-Environment="OLLAMA_ORIGINS=*"
-```
- 
-```bash
-sudo systemctl daemon-reload && sudo systemctl restart ollama
-sudo ss -tlnp | grep 11434   # must show 0.0.0.0:11434
-```
- 
-Notes:
-- `OLLAMA_HOST=0.0.0.0` is required so CT123 (chat server) and CT124 (AnythingLLM) on pve3 can reach Ollama over the LAN. `OLLAMA_HOST` takes a single address, so binding to 10.10.10.45 alone would break local use — restrict by firewall instead (§9).
-- `OLLAMA_KEEP_ALIVE=-1` keeps models in memory (no cold starts). Trade-off: holds 6-8GB RAM permanently — release temporarily with `curl -s http://localhost:11434/api/chat -d '{"model":"richard-fast:latest","keep_alive":0}'` during RAM-heavy jobs.
-- Ollama upgrades reset this override — re-check after every upgrade.
-Reference: https://github.com/ollama/ollama
- 
-### 4.3 Models
- 
-```bash
-ollama pull qwen3.6:8b        # fast default base (~5GB)
-ollama pull qwen3.6:27b       # heavyweight base (~16GB)
-ollama pull deepseek-r1:32b   # optional reasoning model, no tool calling (~19GB)
-```
- 
-### 4.4 Persona models
- 
-Two custom models bake Richard's context in. Both share the same SYSTEM block (professional context, technical environment, interests, communication style, behaviour rules) — see `~/hybrid-llm/richard-fast.modelfile` for the canonical copy.
- 
-```bash
-# Fast (default): FROM qwen3.6:8b, PARAMETER num_ctx 8192
-ollama create richard-fast -f ~/hybrid-llm/richard-fast.modelfile
- 
-# Deep: identical but FROM qwen3.6:27b
-ollama create richard -f ~/hybrid-llm/richard.modelfile
-```
- 
-Modelfile reference: https://github.com/ollama/ollama/blob/main/docs/modelfile.md
- 
-### 4.5 Python dependencies
- 
-```bash
-pip install ddgs --break-system-packages       # DuckDuckGo search (renamed from duckduckgo-search)
-pip install pillow --break-system-packages     # PWA icon generation (optional)
-```
- 
-### 4.6 Hybrid chat server — *historical (Fedora); now CT123 `bearnagh`*
- 
-> Production now runs on CT123 under a systemd unit with `/opt/hybrid-llm/.env.local` (chmod 600) — keys rotated during the July migration. The Fedora copy below is rollback only; do not restart it while CT123 is live (both would answer on different hosts and confuse clients).
- 
-Key features of `server.py`:
-- Ollama-first routing with Claude API fallback (`claude-sonnet-4-6`)
-- Brave **LLM Context API** (`/res/v1/llm/context`) — pre-extracted page content, not snippets
-- DuckDuckGo via `ddgs`
-- Filesystem tools (see §7)
-- Persistent chats with sidebar (`chats/*.json`)
-- PWA manifest, icons, and service worker
-- HTTP 400 tool-rejection auto-retry (for models without tool calling); default model `richard-fast:latest`
-Fedora startup script (rollback):
- 
-```bash
-cat > ~/hybrid-llm/start.sh << 'EOF'
-#!/bin/bash
-source ~/hybrid-llm/.env.local   # keys live here, not in this script
-export OLLAMA_TIMEOUT=600
- 
-echo "Pre-warming richard-fast:latest..."
-curl -s -X POST http://localhost:11434/api/chat \
-  -H "Content-Type: application/json" \
-  -d '{"model":"richard-fast:latest","messages":[{"role":"user","content":"hi"}],"stream":false}' \
-  > /dev/null
- 
-echo "Model loaded - starting server"
-python3 -u ~/hybrid-llm/server.py
-EOF
-chmod +x ~/hybrid-llm/start.sh
- 
-# Secrets file (NOT in git) — populate with an editor, never echo keys into shell history
-touch ~/hybrid-llm/.env.local && chmod 600 ~/hybrid-llm/.env.local
-#   export ANTHROPIC_API_KEY=...
-#   export BRAVE_API_KEY=...
-```
- 
-### 4.7 AnythingLLM (Docker) — *historical (Fedora); now CT124 `lamagan`*
- 
-> Production runs on CT124 (Docker-in-LXC, bge-m3 embedder) and talks to Ollama at `http://10.10.10.45:11434`. `~/anythingllm` on Fedora is the rollback copy — back up its `.env` (SIG_KEY/SIG_SALT) before deleting it.
- 
-```bash
-mkdir -p ~/anythingllm/{storage,hotdir,outputs}
-mkdir -p ~/anythingllm/storage/documents/custom-documents
-sudo dnf install docker docker-compose-plugin -y
-sudo systemctl enable --now docker
-sudo usermod -aG docker $USER   # re-login after
- 
-docker run -d \
-  --name anythingllm \
-  --restart unless-stopped \
-  --add-host=host.docker.internal:host-gateway \
-  -p 3001:3001 \
-  --cap-add SYS_ADMIN \
-  --security-opt label=disable \
-  -v ~/anythingllm/storage:/app/server/storage:z \
-  -v ~/anythingllm/.env:/app/server/.env:z \
-  -v ~/anythingllm/hotdir:/app/collector/hotdir:z \
-  -v ~/anythingllm/outputs:/app/collector/outputs:z \
-  -v /mnt/storage:/app/storage-mount:ro \
-  -e STORAGE_DIR="/app/server/storage" \
-  mintplexlabs/anythingllm
-```
- 
-Flag explanations (hard-won — see Troubleshooting):
-- `:z` on local volumes — shared SELinux label; without it, container recreation leaves stale MCS labels and the collector crash-loops
-- `--security-opt label=disable` — required for the CIFS mount (CIFS files carry no SELinux context, labelling fails)
-- `/mnt/storage` read-only — AnythingLLM reads all documents, can never modify them
-- `.env` must exist as a FILE before first run, or Docker creates it as a root-owned directory
-First-run wizard (Fedora era): LLM Provider = Ollama at `http://host.docker.internal:11434`, model `richard:latest`, embedder Native (since replaced by bge-m3), vector DB LanceDB. Workspaces: **Cybersecurity**, **Personal**.
- 
-Reference: https://docs.anythingllm.com
- 
-### 4.8 CIFS storage mount
- 
-`/etc/fstab` (or systemd automount) entry for the NAS share — critical mount options:
- 
-```
-//10.10.10.32/storage  /mnt/storage  cifs  credentials=...,uid=1000,gid=1000,file_mode=0644,dir_mode=0755,_netdev,x-systemd.automount  0 0
-```
- 
-`file_mode=0644,dir_mode=0755` (world-readable) is required for Docker containers to read the share. The previous `0664/0775` blocked the container user. (On pve3 the CTs get storage via host mounts instead.)
- 
-### 4.9 Tailscale (remote access)
- 
-```bash
-sudo dnf install tailscale -y
-sudo systemctl enable --now tailscaled
-sudo tailscale up   # follow auth link
-```
- 
-Install the Tailscale app on each phone/laptop with the same account. Services are reachable from anywhere over the tailnet (CT123/124 via the `slievemore` subnet router) — no port forwarding, end-to-end encrypted.
- 
-Reference: https://tailscale.com/kb/1017/install
- 
-### 4.10 Immich Remote ML on the workstation GPU — *historical; now CT125 `chimneyrock` (OpenVINO, Arc A310)*
- 
-> Immich's ML URL now points at CT125 (10.10.10.15:3003); faces and Smart Search run on the A310 (GPU-verified 11 Jul 2026). The ROCm container below is the rollback path; if re-enabled, its URL is `http://10.10.10.45:3003`.
- 
-```bash
-docker run -d \
-  --name immich_machine_learning \
-  --restart unless-stopped \
-  --device /dev/kfd \
-  --device /dev/dri \
-  --group-add video \
-  --group-add render \
-  --security-opt seccomp=unconfined \
-  --security-opt label=disable \
-  -v immich-model-cache:/cache \
-  -p 3003:3003 \
-  -e MACHINE_LEARNING_PRELOAD__CLIP__VISUAL="ViT-B-16-SigLIP2__webli" \
-  -e MACHINE_LEARNING_PRELOAD__CLIP__TEXTUAL="ViT-B-16-SigLIP2__webli" \
-  -e MACHINE_LEARNING_PRELOAD__FACIAL_RECOGNITION__DETECTION="buffalo_l" \
-  -e MACHINE_LEARNING_PRELOAD__FACIAL_RECOGNITION__RECOGNITION="buffalo_l" \
-  -e MACHINE_LEARNING_WORKERS=1 \
-  -e MACHINE_LEARNING_MODEL_TTL=0 \
-  ghcr.io/immich-app/immich-machine-learning:release-rocm
- 
-docker update --memory=10g --memory-swap=12g immich_machine_learning
- 
-sudo firewall-cmd --add-port=3003/tcp --permanent
-sudo firewall-cmd --reload
-```
- 
-Critical env vars (see Troubleshooting for the crash story):
-- **PRELOAD vars** — force sequential MIGraphX model compilation at startup. Without them, concurrent compiles corrupt the heap → SIGSEGV crash loop
-- **WORKERS=1** — single worker serialises model loads
-- **MODEL_TTL=0** — never unload models; reload windows risk re-triggering concurrent compiles
-Immich configuration (web UI on CT112):
-- **Admin → Settings → Machine Learning → URL:** CT125 `http://10.10.10.15:3003` (rollback: `http://10.10.10.45:3003`)
-- **Smart Search model:** `ViT-B-16-SigLIP2__webli` — `ViT-SO400M-16-SigLIP2-384__webli` failed MIGraphX compile on gfx1100 and silently fell back to CPU
-- **Version sync:** when updating Immich on CT112, update the ML container too (pin both to version tags)
-Job concurrency (Admin → Settings → Job Settings):
- 
-| Job | Value | Constraint |
+
+## 3. Deployment Reference
+
+Full build commands, rationale and rollback live in `llm-migration-pve3-INTERNAL.md` — this section is the operating summary.
+
+### 3.1 CT123 `bearnagh` — chat server
+
+- `/opt/hybrid-llm/server.py` — pure stdlib Python (3.13), no pip dependencies.
+- `hybrid-llm.service`: `User=hybridllm`, `EnvironmentFile=/opt/hybrid-llm/.env.local`, `Restart=on-failure`, `NoNewPrivileges=yes`.
+- `.env.local` (chmod 600, owner `hybridllm`): `ANTHROPIC_API_KEY`, `BRAVE_API_KEY`, `EXA_API_KEY`, `TAVILY_API_KEY`, `OPENWEATHER_API_KEY`, `IMMICH_URL`, `IMMICH_API_KEY`, `FS_ALLOWED_PATHS=/mnt/storage`, `OLLAMA_ENDPOINT=http://workstation.lan.example.com:11434`, `PORT=8765`, `OLLAMA_TIMEOUT=600`, `CHAT_DIR=/opt/hybrid-llm/chats`, `PYTHONUNBUFFERED=1`, `DEFAULT_MODEL=qwen3.8:27b`, `FALLBACK_MODEL=hybridai-fast:latest`, `HA_URL=http://10.0.0.52:8123`, `HA_TOKEN` (HA long-lived token named `hybrid-chat`). Each key must appear once: systemd silently uses the last copy (duplicate, dead Tavily/OpenWeather lines were removed 4 Dec 2026). Every line must be `KEY=value` — a pasted token on its own line is silently ignored by systemd but is a stray secret (one was found and removed 4 Dec 2026).
+- **Model selection (fixed 4 Dec 2026):** `DEFAULT_MODEL` is read from `.env.local` (code default `qwen3.8:27b`). `/api/status` returns it as `default`, and the page puts it first in the model dropdown, so a newly pulled model no longer becomes the default by accident. If a request names a model Ollama doesn't have, the server uses `DEFAULT_MODEL`, and only falls back to the first listed model if that is missing too. `FALLBACK_MODEL=hybridai-fast:latest` is the model-level retry. To change the default, edit `.env.local` and restart; no code change needed.
+- **Home Assistant tools** (Dec 2026): `ha_search_entities`, `ha_get_state`, `ha_get_history` — HTTP GET only, 10 s state cache, entity-id validation, attribute values truncated. Only offered to Ollama models; `build_tools_anthropic` strips every `ha_*` tool, so HA data never reaches the Claude fallback. Answers that used them show a "Home Assistant" tag.
+- **Immich tag** (Dec 2026): answers that used `search_photos` show an "Immich" tag (hover lists the searches); the status line reads "Searching Immich".
+- **Local service tools** (5 Dec 2026), in `/opt/hybrid-llm/local_services.py`: read-only (HTTP GET only) tools for Paperless (`paperless_search`, `paperless_get_document`), Mealie (`mealie_search_recipes`, `mealie_get_recipe`, `mealie_meal_plan`), Uptime Kuma (`uptime_status`, via `/metrics` with an API key), Sonarr + Radarr (`media_upcoming`), Sonarr + Radarr + Plex (`media_search`), Plex (`plex_activity`), Seerr (`media_requests`) and Audiobookshelf (`audiobooks`). Each is offered only when its key is in `.env.local`: `PAPERLESS_TOKEN`, `MEALIE_TOKEN`, `UPTIME_KUMA_KEY`, `SONARR_KEY`, `RADARR_KEY`, `SEERR_KEY`, `PLEX_TOKEN`, `ABS_TOKEN` (URLs default to the LAN IPs; override with `*_URL`). Save keys with `~/homelab/save-chat-keys.sh` on workstation (hidden input). Each service has its own coloured tag in the chat; file tools show a grey "Files" tag. Plex also answers without a token from the LAN (its "allowed without auth" networks include the LAN).
+- **Reply records** (5 Dec 2026): each saved assistant message carries `meta` = `{source, model, fallback, searches, time}`. The page shows it as a badge (`qwen3.8:27b · local` or `Claude · cloud`, hover for detail), the service tags and the reply time, and redraws them when a chat is reopened. `model_msgs()` strips `meta` before history goes to Ollama or Claude (Claude rejects unknown keys). Replies saved before this show "not recorded"; older photo replies still get an inferred Immich tag from their thumbnail grid. Note `/api/chat` (non-stream) saves a chat too, so delete API test chats afterwards (`DELETE /api/chat/<id>`).
+- **Memories + past chats** (5 Dec 2026), in `/opt/hybrid-llm/chat_memory.py`. **Memories:** short facts kept in `/opt/hybrid-llm/memories.json` (chmod 600, max 100 × 300 chars). The model's `remember` / `forget` tools act only when the user asks ("remember that…"); users can also add and delete memories in **Settings → Memories** (API: `GET/POST /api/memories`, `DELETE /api/memories/<id>`). Memories are appended to the system prompt of **Ollama requests only**; Claude calls get the plain prompt. **Past chats:** `search_chats` (keyword search over `chats/*.json`, excluding the chat being answered) and `get_chat` (one conversation, HTML stripped, long chats trimmed in the middle). Tags: "Past chats" and "Memory". Back up `memories.json` with the chats folder.
+- **Help** (5 Dec 2026): sidebar **Help** button and a "What can I do?" link on the new-chat screen open a guide with tappable example questions. Sections hide themselves when their tools are off (`/api/status` now returns `tools`, the names from `build_tools()`). The `HELP` array in the page script holds the text; add a section there when a new service is added. The composer chip formerly labelled "Web search" is now **Tools**: it always switched *all* tools (web, HA, photos, local services, memories) on or off.
+- **Embedder change** (5 Dec 2026): bge-m3 → **`qwen3-embedding:0.6b`** (Qwen-published MTEB multilingual ~64.3 vs ~59.6; same 1024 dimensions; 32K context). The 4b/8b sizes are better but do not fit beside qwen3.8:27b on the 24 GB card. Changing `EmbeddingModelPref` makes AnythingLLM **reset every workspace** (vectors and vector cache purged, documents detached but kept): save each workspace's document list first, then re-add via `POST /workspace/<slug>/update-embeddings` (lists from 5 Dec in `~/homelab/anythingllm-embed-swap/` on workstation). Re-adding 70 docs took ~50 s. Rollback = same procedure with `bge-m3:latest`.
+- **Local-first rule** (5 Dec 2026): `CLOUD_TOOLS` in `server.py` is an allowlist — only `search_brave`, `search_ddg`, `search_exa`, `search_tavily`, `search_pubmed` and `get_weather` are offered to the Claude fallback, and the Claude tool loop refuses anything else. Photos, files, Home Assistant and all local services stay on the LAN; new tools are local-only by default. Remaining gap: earlier answers in a conversation are sent as history if a later turn falls back to Claude.
+- **UI** (Dec 2026): Onyx-style single page — light/dark/system theme, chat history grouped by date, **rename** (pencil icon or click the title → `PATCH /api/chat/<id>`), delete, copy answer, settings modal, mobile drawer + iOS-safe input; favicon/PWA icons in `/opt/hybrid-llm/static/`. The page is an HTML string inside `server.py` (backslashes doubled).
+- Backups of `server.py` before each change: `server.py.bak*` (12 as of 4 Dec 2026).
+
+### 3.2 CT124 `lamagan` — AnythingLLM
+
+- Data: `/opt/anythingllm` (owner 1000:1000). `SIG_KEY`/`SIG_SALT` in `.env` are unrecoverable if lost — they are inside the restic-scoped path only if this tree is added to backup (see §8 backlog).
+- Container: `mintplexlabs/anythingllm`, `-e STORAGE_DIR="/app/server/storage"` (**required** — omitting crashes the collector), five binds per the migration runbook, `--restart unless-stopped`.
+- Ollama base path and model pref live in `/opt/anythingllm/.env`, not the container env. Live (4 Dec 2026): base path `http://workstation.lan.example.com:11434`, embedder `qwen3-embedding:0.6b` (bge-m3 until 5 Dec 2026), vector DB LanceDB. **Settings (5 Dec 2026):** Ollama context window (`OllamaLLMTokenLimit`) **32768** — must match the chat server and HA, or AnythingLLM loads its own copy (it was unset and loaded at 16K, evicting the shared copy on every chat); keep-alive **1800 s**; telemetry **off**; password protection **on** (password in Bitwarden; the API key still works). House workspace: **rerank** search, top 6 (PEDs already rerank). System default model and all three workspaces (House, PEDs, Training) use **`qwen3.8:27b`** (Training and the system default were re-pointed from deleted models on 4 Dec 2026, via the API: `workspace/<slug>/update` `chatModel`, and `system/update-env` `OllamaLLMModelPref`).
+- Developer API enabled (key held on workstation `~/homelab/.env.local`). The API returns document metadata only, not text. `update-embeddings` deletes remove one entry per call when a document is embedded twice.
+
+### 3.3 CT125 `chimneyrock` — Immich ML
+
+- Image **must match CT112's Immich version**. Immich is **3.4.2** (4 Dec 2026); v3 recorded `v2.7.5-openvino` — check the running tag with `pct exec 125 -- docker ps --format '{{.Image}}'` and keep it equal to the server version. **Upgrading Immich on CT112 requires re-tagging this container in the same maintenance window.**
+- GPU: `dev0: /dev/dri/renderD129,gid=44` on the LXC; `-v /dev/dri/renderD129:/dev/dri/renderD129 --group-add 44` on the container.
+- Env: `MACHINE_LEARNING_WORKERS=1`, `MODEL_TTL=600`, `INTER_OP_THREADS=1`, `INTRA_OP_THREADS=2`, `OMP_NUM_THREADS=2`.
+- Model cache persists at `/opt/immich-ml/cache`.
+- **Never change the CLIP model** (`ViT-B-16-SigLIP2__webli`) without accepting a full re-embed of the library (~38k assets).
+
+### 3.4 Fedora `workstation` — Ollama
+
+ROCm + Ollama install as in v2 §4.1–4.2. **Version 0.40.19** (upgraded 3 Dec 2026 from 0.32.4 — qwen3.8 needs ≥ the newer release). Override `/etc/systemd/system/ollama.service.d/override.conf`:
+
+| Setting | Value | Why |
 |---|---|---|
-| Smart Search | 3 | Remote GPU (shared pipeline) |
-| Face Detection | 3 | Remote GPU (shared pipeline) |
-| Facial Recognition | 2 | CT112 CPU + DB |
-| Thumbnails | 3 | CT112 CPU |
-| Video Transcoding | 1 | CT112 CPU (heaviest) |
-| Metadata Extraction | 5 | Light I/O |
- 
-Bulk re-index sequencing: Smart Search fully first → Face Detection → Facial Recognition (depends on detection output).
- 
-References:
-- https://docs.immich.app/guides/remote-machine-learning/
-- https://docs.immich.app/features/ml-hardware-acceleration/
+| `OLLAMA_HOST` | `10.0.0.45:11434` | Management IP only, never `0.0.0.0`; needs `After=/Wants=network-online.target` |
+| `OLLAMA_ORIGINS` | `*` | Browser clients |
+| `OLLAMA_NUM_PARALLEL` | `1` | KV cache is per slot |
+| `OLLAMA_FLASH_ATTENTION` + `OLLAMA_KV_CACHE_TYPE` | `1` + `q8_0` | KV quantisation requires flash attention |
+| `OLLAMA_MAX_LOADED_MODELS` | `2` | VRAM-aware LRU |
+| `OLLAMA_KEEP_ALIVE` | `30m` | **Not** `-1` — pinning a 27B starves the embedder |
+
+**firewalld** (zone `FedoraWorkstation`): rich rules accept 11434/tcp only from `.13` (chat), `.14` (AnythingLLM), `.50` (eagle/Kuma), `.52` (Home Assistant). A `--permanent` rule is not live until `firewall-cmd --reload` — check with `firewall-cmd --query-rich-rule=...` (no `--permanent`).
+
+**Reminders:** the installer **resets the override** on upgrade — re-apply and check `ss -tlnp | grep 11434` shows `.45`. `ollama pull` exits 0 even when the registry answers 412 "requires a newer version of Ollama" — confirm with `ollama list`.
+
+### 3.5 Models (live inventory, 4 December 2026)
+
+| Model | Size | Role |
+|---|---|---|
+| `qwen3.8:27b` ★ | 17 GB (Q4_K_M) | Default — chat server, AnythingLLM (House/PEDs), Home Assistant Assist. ~16 GB VRAM at 32K context, 100 % GPU, ~37–60 tok/s |
+| `hybridai-think:latest` | 17 GB | Custom reasoning persona (built on `qwen3.6:27b`) |
+| `hybridai-fast:latest` | 7.6 GB | Custom fast persona |
+| `qwen3.6:27b` | 17 GB | Kept as the base of `hybridai-think` |
+| `gemma4:12b` | 7.6 GB | Alternative |
+| `qwen3-embedding:0.6b` | 0.6 GB (1.3 GB loaded at 8K) | Embedder (AnythingLLM RAG), since 5 Dec 2026 |
+| `bge-m3:latest` | 1.2 GB | Previous embedder, kept for rollback only |
+
+FP8 / q8_0 builds of the 27B (~30 GB) do not fit the 24 GB RX 7900 XTX. All clients use `num_ctx 32768` so they **share one loaded instance** — a client asking for a different context size forces a second copy and evicts the embedder. The July names (`hybridai-fast-qwen:3.5-9B`, `hybridai-fast-gemma:e4b`, `hybridai-think-qwen`, `hybridai-think-gemma`) no longer exist; nor do the v2-era `custom`, `custom-fast` and `deepseek-r1`. Modelfiles live on Fedora (`~/hybrid-llm/*.modelfile`) and are consumed by `ollama create` there.
+
 ---
- 
-## 5. File & Directory Layout
- 
-```
-fedhome (current role: Ollama + rollback copies)
-~/hybrid-llm/                  # rollback copy of the chat server (stopped)
-├── server.py  start.sh  .env.local (chmod 600)
-├── richard.modelfile          # 27B persona   ← canonical, used by ollama create
-├── richard-fast.modelfile     # 8B persona    ← canonical
-└── chats/
-~/anythingllm/                 # rollback copy (stopped) — back up .env before deleting
-/etc/systemd/system/ollama.service.d/override.conf
- 
-CT123 bearnagh:  /opt/hybrid-llm/   (server.py, .env.local chmod 600, chats/) — systemd unit
-CT124 lamagan:   AnythingLLM storage + .env (SIG_KEY/SIG_SALT — back up)
-CT125 chimneyrock: Immich ML (OpenVINO) model cache
-```
- 
----
- 
-## 6. Operating the System
- 
-Workstation status checks:
- 
+
+## 4. Operating the System
+
+### Logs
+
 ```bash
-sudo systemctl status ollama --no-pager | grep Active
-ss -tlnp | grep 11434
-curl -s http://10.10.10.45:11434/api/tags | python3 -m json.tool | head
-journalctl -u ollama -f
+pct exec 123 -- journalctl -u hybrid-llm.service -f          # chat server
+pct exec 124 -- docker logs -f anythingllm                    # RAG
+pct exec 125 -- docker logs -f immich-ml                      # photo ML
+journalctl -u ollama -f                                       # Fedora (shows client IPs per request)
 ```
- 
-From pve3 (application tier):
- 
+
+### GPU observation (pve3)
+
 ```bash
-pct exec 123 -- systemctl list-units --type=service --no-pager | grep -iE 'llm|chat'   # unit name per the migration build
-pct exec 123 -- curl -s -o /dev/null -w '%{http_code}\n' http://10.10.10.45:11434/api/tags   # 200 = Ollama reachable
-pct exec 124 -- docker ps --format 'table {{.Names}}\t{{.Status}}'
+intel_gpu_top -d drm:/dev/dri/card2      # A310: Compute = ML inference; Video = Plex transcode
 ```
- 
+
+Expected during an Immich job: Compute engine busy (15–50%+), the ML `python` process holding ~1 GB; RC6 high at idle (models unloaded after 600 s).
+
+### Updating
+
+```bash
+# AnythingLLM (unpinned :latest — check release notes first)
+pct exec 124 -- bash -c 'docker pull mintplexlabs/anythingllm && docker rm -f anythingllm' && <re-run command from migration runbook §4.2>
+
+# Immich ML — ONLY in lock-step with CT112:
+#   1. upgrade Immich on CT112 to vX.Y.Z
+#   2. pct exec 125 -- docker rm -f immich-ml
+#   3. re-run with image tag vX.Y.Z-openvino
+```
+
+### Backups
+
+- CT123/124/125 are on pve3 `vmstorage`; include them in the pve3 vzdump schedule (backlog item — verify they were added).
+- The irreplaceable state: `/opt/anythingllm/.env` (SIG keys) + `anythingllm.db` (CT124), `/opt/hybrid-llm/.env.local` + `chats/` (CT123). Model caches are re-downloadable.
+
 ---
- 
-## 7. Usage Guide
- 
+
+## 5. Usage Guide
+
 ### Hybrid chat (8765)
- 
-Header: model dropdown (richard-fast default; richard for depth; deepseek-r1 for reasoning without search) · Web search toggle · Force Claude · Documents button (opens AnythingLLM — still points at the old Fedora URL until the `server.py` fix, see Status) · Settings · Refresh.
-Sidebar: + New chat, history list (click to load, × to delete).
-Badges: green LOCAL = Ollama answered; amber CLAUDE = fallback; teal tags show searches performed; red = both failed.
- 
-**PWA install (Android):** Chrome → menu ⋮ → Add to Home screen. Works over Tailscale from anywhere.
- 
-### Tool-calling abilities (automatic)
- 
-| Ask about... | Tool used |
-|---|---|
-| Current events, technical research | search_brave (LLM Context — full extracted content) |
-| Sport, news, weather, general | search_ddg |
-| "What's in my storage folder?" | list_files |
-| "Find the boiler manual" | search_files |
-| "Which docs mention X?" | grep_files |
-| "Read me my training log" | read_file |
- 
-Filesystem tools safety: sandboxed to `FS_ALLOWED_PATHS` (default `/mnt/storage`); realpath resolution blocks `../` traversal; read-only; 1MB read cap; binary extensions blocked.
- 
+
+Type and send; responses stream. The model chip in the composer selects any live Ollama model; **Web search** chip is on by default; **Claude** chip routes a message to the cloud. Chats persist server-side, grouped by date in the sidebar; rename with the pencil icon (desktop) or by tapping the title (phone). On phones, Enter adds a new line — send with the button.
+
+Tool-calling (automatic): web search (Brave/Exa/Tavily/DDG), PubMed, weather, file list/search/grep/read within `/mnt/storage`, Immich photo search with inline thumbnails, and **Home Assistant** look-ups (e.g. "what's the battery charge?", "which plugs are on?") — read-only, local model only. Tags under each answer show which tools ran.
+
 ### AnythingLLM (3001)
- 
-Create/choose a workspace → upload documents → Save and Embed → ask questions; answers cite source pages. Use for deep multi-document Q&A; use the chat's filesystem tools for quick file lookups. Chunk large documents before embedding.
- 
+
+Workspaces (4 Dec 2026): **House** (homelab documentation — the newest INTERNAL doc of each topic from `/mnt/storage/Household/HomeNetwork/`; 22 docs, tidied 4 Dec), **PEDs** (sports-science papers), **Training**. Normal chat only searches embedded documents — it cannot see the live network; live checks are done from Claude Code on workstation. Upload documents or point at the read-only `/app/storage-mount`. Embedder is qwen3-embedding:0.6b — cross-lingual retrieval (e.g. Norwegian-language documents surfacing for English queries) is expected to work but **remains unvalidated** (backlog).
+
+### Home Assistant Assist
+
+The Assist button / app / Surface Go dashboard uses the **"Ollama"** pipeline (preferred since 4 Dec 2026) → `conversation.ollama_conversation` → `qwen3.8:27b`. It can control only entities exposed to Assist. Speech-to-text / text-to-speech are still Google cloud (voice not used). With Fedora off, switch the preferred pipeline back to "GoogleAI" if Assist is needed.
+
 ### Immich smart search
- 
-Natural-language photo search works in the Immich UI/app: "red car in the snow", "birthday cake", "documents and receipts".
- 
+
+In the Immich app, natural-language search ("grey car", "beach at sunset") uses CLIP embeddings computed on the A310. Face detection/recognition also runs there. New photos are indexed on upload; bulk jobs via Administration → Jobs.
+
 ---
- 
-## 8. Key Configuration Reference
- 
-| Variable | Where | Value | Purpose |
-|---|---|---|---|
-| ANTHROPIC_API_KEY | CT123 `/opt/hybrid-llm/.env.local` | (Keeper) | Claude fallback |
-| BRAVE_API_KEY | CT123 `/opt/hybrid-llm/.env.local` | (Keeper) | Brave LLM Context |
-| Ollama endpoint | CT123 `server.py` / CT124 LLM provider | `http://10.10.10.45:11434` | Was .131 / .150 in older configs — stale |
-| OLLAMA_TIMEOUT | chat server env | 600 | Ollama response timeout (s) |
-| FS_ALLOWED_PATHS | chat server env (optional) | /mnt/storage | Filesystem tool sandbox |
-| OLLAMA_HOST | fedhome systemd override | 0.0.0.0:11434 | LAN access for CT123/CT124 |
-| OLLAMA_KEEP_ALIVE | fedhome systemd override | -1 | No cold starts |
-| OLLAMA_ORIGINS | fedhome systemd override | * | Browser CORS |
-| DEFAULT_MODEL | server.py | richard-fast:latest | Default chat model |
-| CLAUDE_MODEL | server.py | claude-sonnet-4-6 | Fallback model |
- 
+
+## 6. Security Notes
+
+- All three LXCs are `unprivileged: 1`; the chat server additionally runs as a nologin system user with `NoNewPrivileges`.
+- Secrets live only in `/opt/hybrid-llm/.env.local` and `/opt/anythingllm/.env` (both chmod 600). Never `cat`/`cut` these files when diagnosing — print key names with `grep -oE '^[A-Z_]+=' .env.local`.
+- The chat server's HA token is a long-lived token for a user that should be able to **read** only; the code uses GET only. HA tool output is never sent to Anthropic.
+- Ollama listens on the management IP only and is source-restricted by firewalld; add a client = new rich rule + `--reload`. The `start.sh` cleartext anti-pattern is retired; Anthropic/Brave/Exa keys were rotated at migration.
+- `/mnt/storage` is read-only in both consumers; the chat server's file tools are additionally sandboxed to `FS_ALLOWED_PATHS`.
+- No new inbound exposure: everything is LAN + Tailscale; no router port-forwards.
+- The A310 render node is shared with Plex — a compromised ML container could observe GPU contention but has no display/DRM-master access (`card2` not passed).
+
 ---
- 
-## 9. Security Notes
- 
-- Web UIs have no auth — trusted LAN + Tailscale only; never port-forward or tunnel them publicly.
-- API keys: `.env.local`, chmod 600, never in scripts or git; rotate at provider dashboards if exposed (rotated July 2026).
-- **Ollama lockdown (recommended now that only CT123/CT124 and localhost need it):**
-```bash
-sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="127.0.0.1" port port="11434" protocol="tcp" accept'
-sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.10.10.13" port port="11434" protocol="tcp" accept'
-sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.10.10.14" port port="11434" protocol="tcp" accept'
-sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" port port="11434" protocol="tcp" drop'
-sudo firewall-cmd --reload
-```
- 
-  Add `172.17.0.0/16` only if the Fedora AnythingLLM rollback container is brought back. If Uptime Kuma (`eagle`, 10.10.10.50) monitors Ollama, allow it too — dropped probes stall Kuma.
-- `fedhome` has wired (.45) and Wi-Fi (.46) both up — disable Wi-Fi or reserve both in DHCP to avoid asymmetric routing (backlog).
-- Immich remote ML: image previews cross the LAN unencrypted — fine on trusted LAN; never expose 3003 to the internet.
-- Do NOT manually add docker0 to firewalld zones (see Troubleshooting: ZONE_CONFLICT).
+
+## 7. Troubleshooting
+
+### Chat replies always come from Claude (cloud), never local
+Fedora is off or Ollama is down. `curl http://10.0.0.45:11434/api/tags` from CT123 — power the workstation / `sudo systemctl start ollama`. This is expected behaviour overnight. If Ollama is up but a client still can't reach it, check workstation's firewalld allow-list (runtime, not just `--permanent`).
+
+### `ollama list` on workstation says "could not connect"
+The CLI targets localhost; Ollama is bound to .45. Use `OLLAMA_HOST=10.0.0.45:11434 ollama list`.
+
+### Home Assistant: "Failed to connect" adding the Ollama integration
+workstation's firewall doesn't allow .52 (or the rule is permanent-only). Add the rich rule and `firewall-cmd --reload`.
+
+### Chat: Home Assistant questions answered without data / HTTP 401–400 from HA
+`HA_TOKEN` missing, revoked or mangled (a garbled paste produced a 733-char value with a CR once). Replace the token line; restart `hybrid-llm`.
+
+### Chat: photo search returns nothing
+1. `IMMICH_URL` must be `http://<TAILSCALE-IP>:2283` (it pointed at the old `.108` until 4 Dec 2026).
+2. The `IMMICH_API_KEY` must belong to the Immich user who owns the photos. A key from an account with no photos authenticates fine but every search returns nothing (this happened until 4 Dec 2026, when the key was replaced).
+
+### Chat: a local service tag says the key was rejected, or a service isn't used
+Check the key is in `.env.local` (`grep -c '^PAPERLESS_TOKEN=' .env.local`, never `cat`). Test the module directly on CT123: `set -a; . ./.env.local; set +a; python3 -c "import sys; sys.path.insert(0,'/opt/hybrid-llm'); import local_services as L; print(L.uptime_status(True))"`. The Paperless token must belong to the account that owns the documents: a token for an account that can see few documents works but finds almost nothing.
+
+### Chat: photo results show links but no thumbnails
+The log shows `thumb HTTP 403 … Forbidden` and `/photo-thumb/… 502`. The Immich API key has restricted permissions and lacks **`asset.view`** (Immich: `Missing required permission: asset.view`). Search only needs `asset.read`, so links still work. Edit the key in Immich (Account Settings → API Keys) and tick `asset.view`; no restart needed.
+
+### Chat server: no logs in journal after restart
+`PYTHONUNBUFFERED=1` missing from `.env.local` — Python block-buffers stdout under systemd.
+
+### Chat server: "model not found" on default sends
+`DEFAULT_MODEL` in `.env.local` names a model that no longer exists in `ollama list`. Fix the line and restart `hybrid-llm`. Same failure mode applies to AnythingLLM's system default (`OllamaLLMModelPref`) and per-workspace `chatModel`; fix via the API or UI.
+
+### AnythingLLM crash loop: `TypeError … paths[0] … Received undefined` at `collector/utils/files/index.js:12`
+`STORAGE_DIR` env missing from `docker run`. It is required, not image-baked.
+
+### AnythingLLM: stored credentials/API keys gone after a move
+`SIG_KEY`/`SIG_SALT` changed — the old `.env` wasn't carried across. Restore the original `.env` (this is why `.env.bak` exists).
+
+### Immich: "machine learning service version mismatch" / ML requests rejected
+CT112 and the CT125 image tag have diverged. Re-tag CT125 to the exact server version.
+
+### Immich ML logs: `pthread_setaffinity_np failed … error code 22` spam
+Benign — ORT cannot set CPU affinity inside an unprivileged LXC. Silenced by the explicit thread-count envs; if they've been dropped from the run command, re-add them.
+
+### Immich ML: jobs run but slowly, `intel_gpu_top` Compute idle
+OpenVINO fell back to CPU. Check the container sees `/dev/dri/renderD129` (`docker exec immich-ml ls -l /dev/dri`), the `--group-add 44` is present, and the LXC still carries `dev0:`.
+
+### Plex transcode stutters during big ML jobs
+VRAM contention on the shared 4 GB A310. `MODEL_TTL=600` bounds it; for a one-off bulk re-index, consider pausing Plex or running the job overnight.
+
+### `/mnt/storage` empty inside CT123/124
+The pve3 host CIFS mount is down (oriel offline or creds issue). `mount /mnt/storage-oriel` on the host; `_netdev,nofail` means a failed mount doesn't block boot but leaves the bind empty.
+
+### Docker won't start in a new LXC
+Missing `features: nesting=1,keyctl=1`. Expected storage driver on the ZFS rootfs is `overlayfs` (native); `vfs` indicates a problem.
+
 ---
- 
-## 10. Troubleshooting
- 
-### Chat server answers only via Claude / "Ollama unreachable"
-From CT123: `curl -s -o /dev/null -w '%{http_code}' http://10.10.10.45:11434/api/tags`. Not 200 → Ollama down, bound to 127.0.0.1 after an upgrade (check `ss -tlnp | grep 11434` on fedhome), firewalld rule missing, or the config still points at .150/.131.
- 
-### Ollama not using GPU
-`rocminfo | grep gfx1100`; `rocm-smi --showuse` during a query; `journalctl -u ollama | grep -i "rocm\|gpu"`. Check `groups $USER` includes render+video.
- 
-### "Both Ollama and Claude API failed"
-Check the running server actually has keys (on CT123: `cat /proc/$(pgrep -f server.py)/environ | tr '\0' '\n' | grep -cE "ANTHROPIC|BRAVE"` — count only, don't print values). Classic cause: an old instance started before keys were loaded still holds the port — restart the unit.
- 
-### Model takes 60s+ on first reply
-Cold load. Normal once per Ollama start; KEEP_ALIVE=-1 prevents recurrence (re-check after upgrades).
- 
-### Tool calling rejected (HTTP 400)
-Model doesn't support tools (e.g. deepseek-r1). Server auto-retries without tools — by design. Use qwen-based models for search.
- 
-### Docker daemon won't start: ZONE_CONFLICT 'docker0' already bound to 'trusted'
-Docker 29.x manages docker0 in its own firewalld zone; a manual `--zone=trusted --add-interface=docker0` now blocks daemon startup.
-Fix: `sudo firewall-cmd --zone=trusted --remove-interface=docker0 --permanent && sudo firewall-cmd --reload && sudo systemctl start docker`
- 
-### AnythingLLM crash loop: "TypeError: files is not iterable" (collector)
-Causes in order found: (1) SELinux MCS label from a deleted container stuck on storage files; (2) missing `storage/documents/custom-documents/`; (3) stale hotdir/outputs state. Fix: recreate with `:z` volume flags, ensure the documents subdir exists. (Fedora-era; SELinux does not apply on CT124.)
- 
-### AnythingLLM: Permission denied on the CIFS mount
-(1) CIFS mount needs `file_mode=0644,dir_mode=0755`; (2) container needs `--security-opt label=disable`.
- 
-### Container won't start: mount .env "not a directory"
-Docker auto-created `.env` as a root-owned directory when the bind source was missing. Remove it, fix ownership, recreate the file with the original SIG_KEY/SIG_SALT (must match or stored credentials are orphaned).
- 
-### Immich ML crash loop: SIGSEGV (ROCm era)
-MIGraphX compilation is not thread-safe. Fix: PRELOAD + WORKERS=1 + MODEL_TTL=0 (§4.10).
- 
-### Immich ML: 100% CPU, GPU idle, with a large CLIP model (ROCm era)
-`ViT-SO400M-16-SigLIP2-384__webli` fails MIGraphX compile on gfx1100 and falls back to CPU. Use `ViT-B-16-SigLIP2__webli`.
- 
-### Workstation OOM during heavy jobs
-Historically caused by Ollama + Immich ML compiles + AnythingLLM sharing 32 GB; resolved by the July migration (only Ollama remains). If it recurs, unload models with a `keep_alive:0` request and confirm zram (`zramctl`).
- 
-### Browser shows stale/broken chat UI
-Hard refresh: Ctrl+Shift+R. Known past bug: `history` is a reserved browser global — the chat uses `chatHistory`.
- 
+
+## 8. Backlog / Future Enhancements
+
+- Settings modal still shows an unused "Ollama endpoint" box (old .150 default) — remove or wire up.
+- Chat ideas: stop button, image upload, thinking toggle, regenerate/edit.
+- Optional: local speech for HA Assist (Whisper/Piper) — not needed while voice isn't used.
+- Disable the Fedora chat-server autostart hook; delete retained Fedora data dirs after the confidence window.
+- Add CT123/124/125 to the pve3 vzdump schedule; verify SIG-key state is captured.
+- Validate qwen3-embedding cross-lingual retrieval (CERA/Norwegian documents).
+- Optional model-level failover (qwen → gemma → Claude) in `server.py`.
+- Optional `--cap-add SYS_ADMIN` on AnythingLLM if URL scraping is needed.
+- Optional small always-on model on the A310 (IPEX-LLM path) for overnight local chat — parked; 4 GB VRAM limits this severely.
+
 ---
- 
-## 11. Backlog / Future Enhancements
- 
-| Item | Priority | Notes |
+
+## 9. Change History
+
+| Version | Date | Change |
 |---|---|---|
-| ~~Project 3: LXC migration~~ | Done 11 Jul 2026 | Chat server CT123, AnythingLLM CT124, Immich ML CT125 (A310 OpenVINO); Ollama stays on fedhome |
-| ~~systemd unit for chat server~~ | Done 11 Jul 2026 | On CT123 |
-| `server.py` Documents-button + endpoint defaults → .14 / .45 | High | ~L742/L750; restart unit |
-| Disable Fedora chat-server autostart hook | Medium | `llm-stop.sh` name mismatch — find the real starter |
-| Delete Fedora rollback copies | Medium | After confidence window; back up `~/anythingllm/.env` first |
-| Ollama firewalld lockdown (§9) | Medium | Allow .13/.14/localhost only |
-| Home Assistant Ollama integration | Medium | VM113 → `http://10.10.10.45:11434` |
-| Project 2: Immich search in hybrid chat | High | search_photos tool → Immich API |
-| bge-m3 cross-lingual validation | Medium | CERA/Norwegian test set |
-| Streaming responses / Markdown rendering | Medium/Low | |
-| Chat export (MD/PDF) | Low | |
-| btrfs snapshot before dnf update | Medium | Rollback safety on fedhome |
- 
+| v1 | May 2026 | Initial Fedora-hosted build. |
+| v2 | June 2026 | Immich remote-ML on workstation GPU; AnythingLLM; Tailscale; persistence. |
+| v3 | 11 July 2026 | Front-ends + Immich ML migrated to pve3 (CT123/124/125). Immich ML → OpenVINO on Arc A310, faces on GPU, single container. Chat server → systemd/non-root/.env.local; keys rotated. Model inventory corrected to `hybridai-*` + `bge-m3`. Boot chain fully automatic. |
+| **v4** | **4 December 2026** | **Ollama → workstation .45, 0.40.19, bound to mgmt IP + firewalld allow-list; `qwen3.8:27b` default everywhere. Chat server: Onyx-style UI, rename, icons, read-only HA tools + tag. Home Assistant Assist on Ollama (preferred pipeline). AnythingLLM House workspace rebuilt. Immich address .108 → .21 corrected (docs and chat server). Chat default model now `DEFAULT_MODEL` in `.env.local`; stale model names removed from chat server and AnythingLLM. Stray secret line removed from CT123 `.env.local`.** |
+
 ---
- 
-## 12. References
- 
-**Core:** Ollama https://ollama.com · AnythingLLM https://docs.anythingllm.com · ROCm https://rocm.docs.amd.com · Tailscale https://tailscale.com/kb · Immich remote ML https://docs.immich.app/guides/remote-machine-learning/ · Immich HW accel https://docs.immich.app/features/ml-hardware-acceleration/
-**Models:** Qwen3.6 https://ollama.com/library/qwen3.6 · DeepSeek-R1 https://ollama.com/library/deepseek-r1 · Modelfile https://github.com/ollama/ollama/blob/main/docs/modelfile.md
-**APIs:** Anthropic https://docs.anthropic.com · Brave LLM Context https://api-dashboard.search.brave.com/documentation/services/llm-context
-**Python:** ddgs https://pypi.org/project/ddgs/
- 
----
- 
-## 13. Change History
- 
-| Date | Change |
-|---|---|
-| 2026-05-14 | Initial build: ROCm + Ollama + Qwen2.5:32b/DeepSeek-R1; hybrid chat server with Claude fallback |
-| 2026-05-14 | Brave + DDG search tools; persistent chats with sidebar; Qwen 3.6 migration; richard persona |
-| 2026-05-14 | Brave switched to LLM Context API; AnythingLLM deployed; richard-fast (8B) created as default |
-| 2026-05-15 | Runbook v1 |
-| 2026-05-16 | AnythingLLM bind-mounted to /mnt/storage; SELinux :z + label=disable; CIFS modes 0644/0755 |
-| 2026-06-12 | Docker 29.x ZONE_CONFLICT fix; .env-as-directory recovery; SIG_KEY importance documented |
-| 2026-06-12 | Filesystem tools (list/search/grep/read, sandboxed); Tailscale; PWA; family guide |
-| 2026-06-12 | Immich remote ML on RX 7900 XTX (ROCm); MIGraphX crash loop fixed; memory cap; job concurrency tuned; runbook v2 |
-| 2026-07-11 | Application tier migrated to pve3 (CT123 chat server, CT124 AnythingLLM + bge-m3, CT125 Immich ML on Arc A310/OpenVINO); keys rotated into `.env.local` on CT123 |
-| 2026-10-11 | v2.1: workstation IP corrected to 10.10.10.45 (was .131 here, .150 elsewhere); current-state banner; Fedora sections marked historical/rollback; Ollama firewalld lockdown for .13/.14; backlog refreshed |
- 
----
- 
-## 14. Quick-Reference Card
- 
+
+## 10. Quick-Reference Card
+
 ```
-OLLAMA (fedhome):        http://10.10.10.45:11434      sudo systemctl restart ollama
-CHAT SERVER:             CT123 bearnagh 10.10.10.13    (pve3, systemd)
-ANYTHINGLLM:             CT124 lamagan  10.10.10.14    (pve3, Docker-in-LXC, bge-m3)
-IMMICH ML:               CT125 chimneyrock 10.10.10.15 (pve3, OpenVINO / Arc A310)
- 
-DEFAULT MODEL:           richard-fast:latest  (qwen3.6:8b)
-DEEP MODEL:              richard:latest       (qwen3.6:27b)
-REASONING (no search):   deepseek-r1:32b
- 
-SECRETS:                 CT123 /opt/hybrid-llm/.env.local   (chmod 600)
-LOGS:                    journalctl -u ollama -f            (fedhome)
-GPU CHECK:               rocm-smi --showuse                 (fedhome)
-REACHABILITY:            pct exec 123 -- curl -s -o /dev/null -w '%{http_code}\n' http://10.10.10.45:11434/api/tags
+CHAT     http://10.0.0.13:8765      CT123 bearnagh   systemctl (in CT): hybrid-llm.service
+RAG      http://10.0.0.14:3001      CT124 lamagan    docker: anythingllm
+PHOTO ML http://10.0.0.15:3003      CT125 chimneyrock docker: immich-ml (A310/OpenVINO)
+OLLAMA   http://10.0.0.45:11434     workstation          systemctl: ollama (nightly off = cloud fallback)
+IMMICH   http://<TAILSCALE-IP>:2283      CT112 (pve2)
+HA       http://10.0.0.52:8123      VM113 (pve2)     Assist pipeline "Ollama" (preferred)
+
+Default model: qwen3.8:27b (num_ctx 32768)    Embedder: qwen3-embedding:0.6b
+Ollama CLI:    OLLAMA_HOST=10.0.0.45:11434 ollama ps
+Ollama allow-list (firewalld): .13 .14 .50 .52 — --permanent needs --reload
+GPU watch: intel_gpu_top -d drm:/dev/dri/card2   (Compute = ML, Video = Plex)
+Golden rules: ML image tag == Immich version · never change the CLIP model ·
+              STORAGE_DIR env is mandatory · SIG_KEY/SIG_SALT are unrecoverable
 ```
- 
-*End of runbook v2.1.*
- 
